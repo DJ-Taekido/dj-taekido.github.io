@@ -36,6 +36,25 @@ window.TAEKIDO = {
   // music to start after a tap or click, so this screen makes autoplay work.
   showIntro: true,
 
+  // The Beat Lab (the beat maker at the bottom of the page).
+  beatLab: {
+    // Taekido's own beats, shown under "Taekido's picks" in the Style menu.
+    // Make a beat in the Beat Lab, press Share, and paste the link here:
+    //   { name: "Dragon Kick", link: "https://djtaekido.com/#beat=..." },
+    picks: [
+    ],
+
+    // The current challenge. Change it whenever you like, or set text to "" to hide it.
+    // "sounds" picks the starting sounds when someone presses "Try it":
+    //   drums:  808, house, lofi            bass:   sub, reese, pluck
+    //   piano:  grand, electric, marimba, organ
+    //   guitar: acoustic, clean, rock, funk
+    challenge: {
+      text: "Make a beat using only 808s and marimba.",
+      sounds: { drums: "808", bass: "sub", piano: "marimba" },
+    },
+  },
+
   // Optional. Leave empty ("") to hide the button.
   contactEmail: "",          // e.g. a parent's address for bookings
 };

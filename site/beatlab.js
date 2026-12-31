@@ -6,6 +6,7 @@
    - piano: additive / FM synthesis
    - guitar: Karplus-Strong plucked-string synthesis
    Notes always come from the chosen key + mood, so nothing sounds wrong.
+   Each instrument has two patterns (A and B) that can be chained.
    ═══════════════════════════════════════════════ */
 (() => {
   "use strict";
@@ -42,10 +43,14 @@
   const emptyGrid = (rows) => Array.from({ length: rows }, () => Array(STEPS).fill(false));
   const blank = () => ({
     bpm: 112, swing: 0.12, space: 0.25, key: 0, scale: "happy",
-    inst: Object.fromEntries(INSTS.map((i) => [i.id, { tone: i.tones[0][0], vol: 0.8, mute: false, grid: emptyGrid(rowsOf(i)) }])),
+    name: "", chain: false,
+    edit: 0, // which pattern is on screen: 0 = A, 1 = B
+    inst: Object.fromEntries(INSTS.map((i) => [i.id, { tone: i.tones[0][0], vol: 0.8, mute: false, pats: [emptyGrid(rowsOf(i)), emptyGrid(rowsOf(i))] }])),
   });
   let S = blank();
   let tab = "drums";
+  const gridOf = (id, pat = S.edit) => S.inst[id].pats[pat];
+  const patEmpty = (pat) => INSTS.every((i) => !gridOf(i.id, pat).some((row) => row.some(Boolean)));
 
   /* ── Presets ───────────────────────────────── */
   const chord = (s, rows) => rows.map((r) => [s, r]);
@@ -95,6 +100,31 @@
     empty: { name: "Empty", bpm: 112, swing: 0, space: 25, key: 0, scale: "happy" },
   };
 
+  // Optional extras from config.js: Taekido's own beats and the current challenge
+  const LAB = (window.TAEKIDO && window.TAEKIDO.beatLab) || {};
+  const PICKS = (LAB.picks || []).filter((p) => p && p.name && /#beat=/.test(p.link || ""));
+  const CHALLENGE = LAB.challenge && LAB.challenge.text ? LAB.challenge : null;
+
+  function loadBeat(n) {
+    S = n;
+    refreshAll();
+    applyMix();
+    save();
+  }
+  function applyPick(i) {
+    try { loadBeat(parseLink(PICKS[i].link)); msg(`${PICKS[i].name} by Taekido. Press play!`); }
+    catch (e) { msg("Oops, that beat didn't load."); }
+  }
+  function startChallenge() {
+    const n = blank();
+    INSTS.forEach((i) => {
+      const want = (CHALLENGE.sounds || {})[i.id];
+      if (i.tones.some(([id]) => id === want)) n.inst[i.id].tone = want;
+    });
+    loadBeat(n);
+    msg("Challenge on! Start tapping squares. (Undo brings your old beat back.)", 6000);
+  }
+
   function applyPreset(id) {
     const P = PRESETS[id];
     if (!P) return;
@@ -105,13 +135,10 @@
       if (P.tones && P.tones[i.id]) st.tone = P.tones[i.id];
       if (P.vols && P.vols[i.id] != null) st.vol = P.vols[i.id];
     });
-    (P.drums || []).forEach((str, r) => [...str].forEach((ch, s) => (n.inst.drums.grid[r][s] = ch === "x")));
+    (P.drums || []).forEach((str, r) => [...str].forEach((ch, s) => (n.inst.drums.pats[0][r][s] = ch === "x")));
     ["bass", "piano", "guitar"].forEach((id) =>
-      (P[id] || []).forEach(([s, r]) => { if (r < MEL_ROWS && s < STEPS) n.inst[id].grid[r][s] = true; }));
-    S = n;
-    refreshAll();
-    applyMix();
-    save();
+      (P[id] || []).forEach(([s, r]) => { if (r < MEL_ROWS && s < STEPS) n.inst[id].pats[0][r][s] = true; }));
+    loadBeat(n);
   }
 
   /* ── Music theory ──────────────────────────── */
@@ -127,7 +154,7 @@
   /* ═══════════════════════════════════════════
      AUDIO ENGINE
      ═══════════════════════════════════════════ */
-  let ctx = null, mix, comp, master, revSend, buses = {}, kitFilter, bassShaper, gtrIn, gtrClean, gtrRock, noiseBuf, pianoWave, recDest;
+  let ctx = null, mix, comp, master, revSend, buses = {}, kitFilter, bassShaper, gtrIn, gtrClean, gtrRock, noiseBuf, pianoWave, recDest, dropFilter, drumGate;
   let ownCtx = null;
   const getCtx = () => {
     if (window.TK) return window.TK.getCtx();
@@ -149,6 +176,7 @@
     return buf;
   }
 
+  const OPEN = 20000; // filter frequency that lets everything through
   function initAudio() {
     ctx = getCtx();
     if (mix) return;
@@ -156,7 +184,9 @@
     comp = ctx.createDynamicsCompressor();
     comp.threshold.value = -14; comp.knee.value = 10; comp.ratio.value = 4; comp.attack.value = 0.003; comp.release.value = 0.2;
     master = ctx.createGain(); master.gain.value = 0.85;
-    mix.connect(comp); comp.connect(master); master.connect(ctx.destination);
+    // The DROP button closes this filter ("underwater") and the drum gate, then snaps both open
+    dropFilter = ctx.createBiquadFilter(); dropFilter.type = "lowpass"; dropFilter.frequency.value = OPEN;
+    mix.connect(comp); comp.connect(dropFilter); dropFilter.connect(master); master.connect(ctx.destination);
 
     const conv = ctx.createConvolver(); conv.buffer = impulse(2.4);
     revSend = ctx.createGain();
@@ -167,7 +197,8 @@
     for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
     pianoWave = ctx.createPeriodicWave(new Float32Array(9), Float32Array.from([0, 1, 0.5, 0.28, 0.14, 0.09, 0.05, 0.03, 0.02]));
 
-    INSTS.forEach((i) => { const g = ctx.createGain(); g.connect(mix); buses[i.id] = g; });
+    drumGate = ctx.createGain(); drumGate.connect(mix);
+    INSTS.forEach((i) => { const g = ctx.createGain(); g.connect(i.id === "drums" ? drumGate : mix); buses[i.id] = g; });
     kitFilter = ctx.createBiquadFilter(); kitFilter.type = "lowpass"; kitFilter.connect(buses.drums);
     bassShaper = ctx.createWaveShaper(); bassShaper.curve = softClip(2.5); bassShaper.connect(buses.bass);
 
@@ -373,11 +404,68 @@
     else guitar(tone, f, t + idx * 0.014); // tiny offset per note = a strum
   }
 
+  /* ── The drop ──────────────────────────────────
+     Hold: drums cut out, everything goes underwater, a riser builds.
+     Let go: it all slams back in on the next bar (see scheduler). */
+  let drop = "off"; // off → hold → armed → off
+  let riser = null;
+  function holdDrop() {
+    if (drop === "hold") return;
+    if (!playing) start();
+    const now = ctx.currentTime;
+    drop = "hold";
+    dropFilter.frequency.cancelScheduledValues(now);
+    dropFilter.frequency.setTargetAtTime(320, now, 0.25);
+    drumGate.gain.cancelScheduledValues(now);
+    drumGate.gain.setTargetAtTime(0, now, 0.01);
+    if (!riser) {
+      const g = gainNode(master);
+      g.gain.setValueAtTime(0.0001, now); g.gain.setTargetAtTime(0.16, now, 1.5);
+      const bp = ctx.createBiquadFilter(); bp.type = "bandpass"; bp.Q.value = 1.5; bp.connect(g);
+      bp.frequency.setValueAtTime(400, now); bp.frequency.exponentialRampToValueAtTime(7000, now + 5);
+      const n = ctx.createBufferSource(); n.buffer = noiseBuf; n.loop = true; n.connect(bp); n.start(now);
+      const o = ctx.createOscillator(), og = gainNode(g); og.gain.value = 0.25;
+      o.type = "sawtooth"; o.connect(og); o.start(now);
+      o.frequency.setValueAtTime(110, now); o.frequency.exponentialRampToValueAtTime(880, now + 5);
+      riser = { g, srcs: [n, o] };
+    }
+    updateDropBtn();
+  }
+  function releaseDrop() {
+    if (drop !== "hold") return;
+    getCtx(); // iOS only wakes audio up when the finger lifts
+    drop = "armed";
+    updateDropBtn();
+  }
+  function openDrop(t) { // back to normal at time t
+    dropFilter.frequency.cancelScheduledValues(t);
+    dropFilter.frequency.setValueAtTime(OPEN, t);
+    drumGate.gain.cancelScheduledValues(t);
+    drumGate.gain.setValueAtTime(1, t);
+    if (riser) {
+      riser.g.gain.cancelScheduledValues(t);
+      riser.g.gain.setTargetAtTime(0, t, 0.015);
+      riser.srcs.forEach((x) => x.stop(t + 0.15));
+      riser = null;
+    }
+    drop = "off";
+    updateDropBtn();
+  }
+  function slam(t) {
+    openDrop(t);
+    sweep("sine", 130, 30, 0.35, t, 0.9, 1.3, mix); // boom
+    const g = gainNode(mix); env(g, t, 0.3, 0.002, 1.6); // crash
+    const hp = ctx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 5000; hp.connect(g);
+    const n = ctx.createBufferSource(); n.buffer = noiseBuf; n.loop = true; n.connect(hp); n.start(t); n.stop(t + 1.7);
+  }
+
   /* ═══════════════════════════════════════════
      SEQUENCER
      ═══════════════════════════════════════════ */
   let playing = false, step = 0, nextTime = 0, timer = 0, raf = 0, lastDrawn = -1;
+  let playPat = 0, firstBar = true;
   const queue = [];
+  let recent = []; // the last few scheduled steps, so live hits can snap to the nearest one
 
   function scheduleStep(s, t) {
     const spb = 60 / S.bpm / 4;
@@ -386,17 +474,18 @@
       const st = S.inst[inst.id];
       if (st.mute) return;
       let any = false;
+      const grid = gridOf(inst.id, playPat);
       if (inst.id === "drums") {
-        st.grid.forEach((row, r) => { if (row[s]) { drum(r, t, st.tone); any = true; } });
+        grid.forEach((row, r) => { if (row[s]) { drum(r, t, st.tone); any = true; } });
       } else {
         const tie = (TIE[inst.id] || []).includes(st.tone);
         let n = 0;
         for (let r = 0; r < MEL_ROWS; r++) {
-          if (!st.grid[r][s]) continue;
+          if (!grid[r][s]) continue;
           any = true;
-          if (tie && s > 0 && st.grid[r][s - 1]) continue; // still holding the previous note
+          if (tie && s > 0 && grid[r][s - 1]) continue; // still holding the previous note
           let len = 1;
-          if (tie) while (s + len < STEPS && st.grid[r][s + len]) len++;
+          if (tie) while (s + len < STEPS && grid[r][s + len]) len++;
           melodic(inst.id, st.tone, freqOf(inst, r), t, len * spb, n++);
         }
       }
@@ -404,12 +493,26 @@
     });
     return hits;
   }
+  // Called at the start of every bar. An empty pattern is skipped when chaining.
+  function nextPattern(first) {
+    if (!S.chain) return S.edit;
+    const want = first ? 0 : 1 - playPat;
+    return patEmpty(want) ? 1 - want : want;
+  }
   function scheduler() {
     const spb = 60 / S.bpm / 4;
     while (nextTime < ctx.currentTime + 0.12) {
       const t = nextTime + (step % 2 ? spb * S.swing * 0.66 : 0);
+      let slammed = false;
+      if (step === 0) {
+        playPat = nextPattern(firstBar);
+        firstBar = false;
+        if (drop === "armed") { slam(t); slammed = true; }
+      }
       const hits = scheduleStep(step, t);
-      queue.push({ step, time: t, hits, kick: !S.inst.drums.mute && S.inst.drums.grid[0][step] });
+      queue.push({ step, time: t, hits, pat: playPat, slammed, kick: !S.inst.drums.mute && gridOf("drums", playPat)[0][step] });
+      recent.push({ step, time: t, pat: playPat });
+      if (recent.length > 8) recent.shift();
       nextTime += spb;
       step = (step + 1) % STEPS;
     }
@@ -418,7 +521,9 @@
     if (!playing) return;
     while (queue.length && queue[0].time <= ctx.currentTime) {
       const q = queue.shift();
-      highlight(q.step);
+      highlight(q.pat === S.edit ? q.step : -1);
+      showPlayingPat(q.pat);
+      if (q.slammed) flashLab();
       q.hits.forEach(flashTab);
       if (window.TK) window.TK.pulse(q.kick ? 1 : q.hits.length ? 0.3 : 0);
     }
@@ -427,7 +532,7 @@
   function start() {
     initAudio();
     if (window.TK) window.TK.pauseMusic();
-    playing = true; step = 0; queue.length = 0;
+    playing = true; step = 0; queue.length = 0; recent = []; firstBar = true;
     nextTime = ctx.currentTime + 0.06;
     clearInterval(timer);
     timer = setInterval(scheduler, 25);
@@ -442,7 +547,9 @@
     playing = false;
     clearInterval(timer);
     cancelAnimationFrame(raf);
+    openDrop(ctx.currentTime);
     highlight(-1);
+    showPlayingPat(-1);
     root.classList.remove("is-on");
     $(".lab__play span").textContent = "Play beat";
     if (recorder) recorder.stop();
@@ -452,6 +559,17 @@
     const inst = BY_ID[instId], st = S.inst[instId], t = ctx.currentTime + 0.01;
     if (instId === "drums") drum(r, t, st.tone);
     else melodic(instId, st.tone, freqOf(inst, r), t, (60 / S.bpm / 4) * 2, 0);
+  }
+
+  // Finger drumming: hear it now, and while the beat plays also write it on the nearest step
+  function liveHit(instId, r) {
+    preview(instId, r);
+    flashTab(instId);
+    if (!playing || !recent.length || S.inst[instId].mute) return;
+    const heard = ctx.currentTime - (ctx.outputLatency || 0);
+    const near = recent.reduce((a, b) => (Math.abs(b.time - heard) < Math.abs(a.time - heard) ? b : a));
+    setCell(instId, near.pat, r, near.step, true);
+    renderTabs(); save();
   }
 
   /* ═══════════════════════════════════════════
@@ -472,12 +590,25 @@
       <label class="sel">Mood <select data-k="scale">${Object.entries(SCALES).map(([id, s]) => `<option value="${id}">${s.name}</option>`).join("")}</select></label>
       <label class="sel">Style <select data-k="preset"><option value="">Pick a style…</option>${Object.entries(PRESETS).map(([id, p]) => `<option value="${id}">${p.name}</option>`).join("")}</select></label>
       <div class="lab__actions">
+        <button class="btn btn--ghost" type="button" data-act="undo" disabled>Undo</button>
         <button class="btn btn--ghost" type="button" data-act="surprise">Surprise me</button>
         <button class="btn btn--ghost" type="button" data-act="share">Share</button>
         ${canRecord ? `<button class="btn btn--ghost" type="button" data-act="record">Record</button>` : ""}
         <button class="btn btn--ghost" type="button" data-act="clear">Clear all</button>
       </div>
     </div>
+    <div class="lab__perform">
+      <button class="lab__drop" type="button" aria-label="Drop: hold to build up, let go to drop"><b>DROP</b><small>Hold… then let go</small></button>
+      <div class="lab__pats" role="group" aria-label="Patterns">
+        <span class="lab__inst-label">Pattern</span>
+        <button class="pat" type="button" data-pat="0" aria-label="Pattern A">A</button>
+        <button class="pat" type="button" data-pat="1" aria-label="Pattern B">B</button>
+        <button class="tool tool--chain" type="button" data-act="chain" aria-pressed="false" aria-label="Play A then B">A → B</button>
+        <button class="tool" type="button" data-act="copy-pat"></button>
+      </div>
+      <label class="lab__beatname"><span>Beat name</span><input type="text" maxlength="24" autocomplete="off" spellcheck="false" placeholder="Midnight Pizza" data-k="name" /></label>
+    </div>
+    <div class="lab__challenge" hidden><p><b>Challenge</b> <span></span></p><button class="tool" type="button" data-act="challenge">Try it</button></div>
     <div class="lab__tabs" role="tablist" aria-label="Instruments">
       ${INSTS.map((i) => `<button class="lab__tab" type="button" role="tab" data-tab="${i.id}" style="--c:${i.c}"><span class="dot"></span>${i.name}<span class="count"></span></button>`).join("")}
     </div>
@@ -496,8 +627,19 @@
     </div>
     <div class="lab__foot">
       <span class="lab__msg" aria-live="polite"></span>
-      <span>Tip: tap a row name to hear it.</span>
+      <span>Slide across the squares to paint. While it plays, tap the row names${matchMedia("(pointer: fine)").matches ? " or press keys 1 to 6" : ""} to drum along. Use a made-up beat name, not your own.</span>
     </div>`;
+
+  // Text from config.js goes in as plain text, never as HTML
+  if (PICKS.length) {
+    const g = document.createElement("optgroup"); g.label = "Taekido's picks";
+    PICKS.forEach((p, i) => g.append(new Option(p.name, "pick:" + i)));
+    $('[data-k="preset"]').append(g);
+  }
+  if (CHALLENGE) {
+    $(".lab__challenge span").textContent = CHALLENGE.text;
+    $(".lab__challenge").hidden = false;
+  }
 
   let cols = [];
   function renderTransport() {
@@ -506,13 +648,37 @@
     $('[data-k="space"]').value = Math.round(S.space * 100); $('[data-o="space"]').textContent = Math.round(S.space * 100) + "%";
     $('[data-k="key"]').value = S.key;
     $('[data-k="scale"]').value = S.scale;
+    $('[data-k="name"]').value = S.name;
+  }
+  function renderPats() {
+    $$(".pat").forEach((b) => b.setAttribute("aria-pressed", String(+b.dataset.pat === S.edit)));
+    $('[data-act="chain"]').setAttribute("aria-pressed", String(S.chain));
+    $('[data-act="copy-pat"]').textContent = S.edit ? "Copy B to A" : "Copy A to B";
+  }
+  function showPlayingPat(p) { $$(".pat").forEach((b) => b.classList.toggle("is-playing", +b.dataset.pat === p)); }
+  function updateDropBtn() {
+    const b = $(".lab__drop");
+    b.classList.toggle("is-held", drop === "hold");
+    b.classList.toggle("is-armed", drop === "armed");
+    b.querySelector("small").textContent = drop === "hold" ? "Let go!" : drop === "armed" ? "Here it comes…" : "Hold… then let go";
+  }
+  function flashLab() {
+    if (window.TK) window.TK.pulse(1);
+    if (!root.animate || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    root.animate([{ backgroundColor: "#8a3cc8", boxShadow: "0 0 120px 10px rgba(255,43,214,.8)" }, {}], { duration: 700, easing: "ease-out" });
+  }
+  function setCell(instId, pat, r, s, on) {
+    gridOf(instId, pat)[r][s] = on;
+    if (instId !== tab || pat !== S.edit) return;
+    const p = root.querySelector(`.pad[data-row="${r}"][data-s="${s}"]`);
+    if (p) { p.classList.toggle("on", on); p.setAttribute("aria-pressed", String(on)); }
   }
   function renderTabs() {
     $$(".lab__tab").forEach((b) => {
       const id = b.dataset.tab, st = S.inst[id];
       b.setAttribute("aria-selected", String(id === tab));
       b.classList.toggle("is-muted", st.mute);
-      const n = st.grid.reduce((a, row) => a + row.filter(Boolean).length, 0);
+      const n = gridOf(id).reduce((a, row) => a + row.filter(Boolean).length, 0);
       b.querySelector(".count").textContent = n ? n : "";
     });
   }
@@ -527,7 +693,7 @@
     renderGrid();
   }
   function renderGrid() {
-    const inst = BY_ID[tab], st = S.inst[tab], rows = rowsOf(inst);
+    const inst = BY_ID[tab], grid = gridOf(tab), rows = rowsOf(inst);
     const order = inst.rows ? range(0, rows) : range(0, rows).reverse(); // melodic: highest note on top
     const scLen = SCALES[S.scale].steps.length;
     $(".lab__grid").innerHTML = order.map((r) => {
@@ -536,13 +702,13 @@
       const isRoot = !inst.rows && r % scLen === 0;
       return `<div class="lab__row${isRoot ? " is-root" : ""}" style="--c:${color}">
         <button class="lab__name" type="button" data-row="${r}" aria-label="Hear ${label}">${label}</button>
-        ${range(0, STEPS).map((s) => `<button class="pad${s % 4 === 0 ? " q" : ""}${st.grid[r][s] ? " on" : ""}" type="button" data-row="${r}" data-s="${s}" aria-pressed="${st.grid[r][s]}" aria-label="${label}, step ${s + 1}"></button>`).join("")}
+        ${range(0, STEPS).map((s) => `<button class="pad${s % 4 === 0 ? " q" : ""}${grid[r][s] ? " on" : ""}" type="button" data-row="${r}" data-s="${s}" aria-pressed="${grid[r][s]}" aria-label="${label}, step ${s + 1}"></button>`).join("")}
       </div>`;
     }).join("");
     cols = range(0, STEPS).map((s) => $$(`.pad[data-s="${s}"]`));
     lastDrawn = -1;
   }
-  function refreshAll() { renderTransport(); renderTabs(); renderInst(); }
+  function refreshAll() { renderTransport(); renderPats(); renderTabs(); renderInst(); }
 
   function highlight(s) {
     if (lastDrawn >= 0 && cols[lastDrawn]) cols[lastDrawn].forEach((p) => p.classList.remove("now"));
@@ -599,7 +765,7 @@
         for (let s = 0, k = 0; s < STEPS; s += 2, k++) if (chance(0.85)) g[shape[k % shape.length]][s] = true;
       }
     }
-    S.inst[id].grid = g;
+    S.inst[id].pats[S.edit] = g;
   }
 
   /* ── Save / share ──────────────────────────── */
@@ -610,12 +776,16 @@
     const n = parseInt(h.substr(r * 4, 4), 16) || 0;
     return Array.from({ length: STEPS }, (_, i) => !!(n & (1 << i)));
   });
+  const patHasNotes = (g) => g.some((row) => row.some(Boolean));
+  // Whole characters only (no half emoji), max 24
+  const cleanName = (x) => [...String(x || "")].filter((c) => !/^[\ud800-\udfff]$/.test(c) && c >= " ").slice(0, 24).join("");
+  // "h" (pattern B), "c" (chain) and "n" (name) are optional, so older links still load
   function serialize() {
     return {
-      v: 1, b: S.bpm, w: Math.round(S.swing * 100), s: Math.round(S.space * 100), k: S.key, m: S.scale,
+      v: 1, ...(S.name.trim() ? { n: encodeURIComponent(S.name.trim()) } : {}), ...(S.chain ? { c: 1 } : {}), b: S.bpm, w: Math.round(S.swing * 100), s: Math.round(S.space * 100), k: S.key, m: S.scale,
       i: Object.fromEntries(INSTS.map((i) => {
         const st = S.inst[i.id];
-        return [i.id, { t: st.tone, v: Math.round(st.vol * 100), u: st.mute ? 1 : 0, g: gridToHex(st.grid) }];
+        return [i.id, { t: st.tone, v: Math.round(st.vol * 100), u: st.mute ? 1 : 0, g: gridToHex(st.pats[0]), ...(patHasNotes(st.pats[1]) ? { h: gridToHex(st.pats[1]) } : {}) }];
       })),
     };
   }
@@ -627,28 +797,58 @@
     n.space = num(o.s, 0, 100, 25) / 100;
     n.key = Math.round(num(o.k, 0, 11, 0));
     n.scale = SCALES[o.m] ? o.m : "happy";
+    n.chain = !!o.c;
+    try { n.name = cleanName(decodeURIComponent(o.n || "")); } catch (e) { /* bad name: leave it empty */ }
     INSTS.forEach((i) => {
       const src = o.i && o.i[i.id], st = n.inst[i.id];
       if (!src) return;
       if (i.tones.some(([id]) => id === src.t)) st.tone = src.t;
       st.vol = num(src.v, 0, 100, 80) / 100;
       st.mute = !!src.u;
-      if (typeof src.g === "string" && /^[0-9a-f]*$/i.test(src.g)) st.grid = hexToGrid(src.g, rowsOf(i));
+      [src.g, src.h].forEach((h, p) => {
+        if (typeof h === "string" && /^[0-9a-f]*$/i.test(h)) st.pats[p] = hexToGrid(h, rowsOf(i));
+      });
     });
     return n;
   }
   let saveTimer = 0;
-  function save() {
+  function store() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => { try { localStorage.setItem(STORE, JSON.stringify(serialize())); } catch (e) {} }, 300);
   }
+  // Every finished change goes through save(), which also remembers the beat before it for Undo
+  let undoStack = [], committed = "";
+  function save() {
+    const now = JSON.stringify(serialize());
+    if (now !== committed) {
+      undoStack.push({ beat: committed, edit: S.edit });
+      if (undoStack.length > 60) undoStack.shift();
+      committed = now;
+    }
+    updateUndoBtn();
+    store();
+  }
+  function undo() {
+    const u = undoStack.pop();
+    if (!u) return;
+    S = deserialize(JSON.parse(u.beat));
+    S.edit = u.edit;
+    committed = u.beat;
+    refreshAll(); applyMix(); updateUndoBtn(); store();
+  }
+  function updateUndoBtn() { $('[data-act="undo"]').disabled = !undoStack.length; }
   const toB64 = (s) => btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   const fromB64 = (s) => atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+  function parseLink(link) {
+    const m = String(link).match(/#beat=([A-Za-z0-9_-]+)$/);
+    if (!m) throw new Error("bad link");
+    return deserialize(JSON.parse(fromB64(m[1])));
+  }
   function share() {
     const url = `${location.origin}${location.pathname}#beat=${toB64(JSON.stringify(serialize()))}`;
     const touch = matchMedia("(pointer: coarse)").matches;
     if (touch && navigator.share) {
-      navigator.share({ title: "My beat on DJ Taekido's Beat Lab", url }).catch(() => {});
+      navigator.share({ title: `${S.name.trim() || "My beat"} on DJ Taekido's Beat Lab`, url }).catch(() => {});
     } else if (navigator.clipboard && window.isSecureContext) {
       navigator.clipboard.writeText(url).then(() => msg("Link copied! Send it to a friend."), () => window.prompt("Copy this link:", url));
     } else {
@@ -672,7 +872,7 @@
       const ext = /mp4/.test(blob.type) ? "m4a" : /ogg/.test(blob.type) ? "ogg" : "webm";
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = `my-beat-${S.bpm}bpm.${ext}`;
+      a.download = `${S.name.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "") || "my-beat"}-${S.bpm}bpm.${ext}`;
       document.body.appendChild(a); a.click();
       setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
       recorder = null;
@@ -692,20 +892,94 @@
   }
 
   /* ── Events ────────────────────────────────── */
+  /* Squares: tap to toggle, slide to paint. On touch screens a sideways slide
+     paints and an up/down slide scrolls the page (touch-action: pan-y), so
+     nothing changes until we know which one it is. */
+  const strokes = new Map(); // one per finger
+  function paintTo(k, r, s) {
+    const from = r === k.r ? k.s : s; // fill squares skipped by a fast slide
+    let added = false;
+    for (let x = Math.min(from, s); x <= Math.max(from, s); x++) {
+      if (gridOf(tab)[r][x] !== k.on) { setCell(tab, S.edit, r, x, k.on); added = k.on; }
+    }
+    k.r = r; k.s = s;
+    if (added && !playing) preview(tab, r);
+  }
+  root.addEventListener("pointerdown", (e) => {
+    const name = e.target.closest(".lab__name");
+    if (name && playing && e.button === 0) { liveHit(tab, +name.dataset.row); return; }
+    const pad = e.target.closest(".pad");
+    if (!pad || e.button !== 0) return;
+    const r = +pad.dataset.row, s = +pad.dataset.s;
+    const k = { r, s, on: !gridOf(tab)[r][s], touch: e.pointerType !== "mouse", painting: false };
+    strokes.set(e.pointerId, k);
+    if (!k.touch) { k.painting = true; paintTo(k, r, s); }
+  });
+  window.addEventListener("pointermove", (e) => {
+    const k = strokes.get(e.pointerId);
+    if (!k) return;
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    const pad = el && el.closest("#lab .pad");
+    if (!pad) return;
+    const r = k.touch ? k.r : +pad.dataset.row, s = +pad.dataset.s; // fingers wobble: stay on one row
+    if (r === k.r && s === k.s) return;
+    if (!k.painting) { k.painting = true; paintTo(k, k.r, k.s); }
+    paintTo(k, r, s);
+  });
+  function endStroke(e) {
+    const k = strokes.get(e.pointerId);
+    if (!k) return;
+    strokes.delete(e.pointerId);
+    if (!k.painting) {
+      if (e.type === "pointercancel") return; // it was a scroll
+      paintTo(k, k.r, k.s);
+    }
+    renderTabs(); save();
+  }
+  window.addEventListener("pointerup", endStroke);
+  window.addEventListener("pointercancel", endStroke);
+
+  /* DROP button: mouse, touch and keyboard (hold space or enter) */
+  const dropBtn = $(".lab__drop");
+  const isPress = (e) => e.code === "Space" || e.key === "Enter";
+  dropBtn.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    try { dropBtn.setPointerCapture(e.pointerId); } catch (err) {}
+    holdDrop();
+  });
+  ["pointerup", "pointercancel", "lostpointercapture", "blur"].forEach((ev) => dropBtn.addEventListener(ev, releaseDrop));
+  dropBtn.addEventListener("contextmenu", (e) => e.preventDefault());
+  dropBtn.addEventListener("keydown", (e) => { if (isPress(e)) { e.preventDefault(); if (!e.repeat) holdDrop(); } });
+  dropBtn.addEventListener("keyup", (e) => { if (isPress(e)) { e.preventDefault(); releaseDrop(); } });
+  // Screen readers send a bare click
+  dropBtn.addEventListener("click", (e) => { if (e.detail === 0) { holdDrop(); releaseDrop(); } });
+
+  /* Keys 1 to 6 play the drums while the Beat Lab is on or on screen */
+  document.addEventListener("keydown", (e) => {
+    const m = /^(?:Digit|Numpad)([1-6])$/.exec(e.code);
+    if (!m || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target.closest("input[type=text], textarea") || document.body.classList.contains("gated")) return;
+    const box = root.getBoundingClientRect();
+    if (!playing && (box.bottom < 0 || box.top > innerHeight)) return;
+    liveHit("drums", +m[1] - 1);
+  });
+
   root.addEventListener("click", (e) => {
     const t = e.target.closest("button");
     if (!t || !root.contains(t)) return;
 
     if (t.classList.contains("pad")) {
-      const r = +t.dataset.row, s = +t.dataset.s, st = S.inst[tab];
-      st.grid[r][s] = !st.grid[r][s];
-      t.classList.toggle("on", st.grid[r][s]);
-      t.setAttribute("aria-pressed", String(st.grid[r][s]));
-      if (st.grid[r][s] && !playing) preview(tab, r);
+      if (e.detail !== 0) return; // pointers are handled above; this is the keyboard
+      const r = +t.dataset.row, s = +t.dataset.s;
+      paintTo({ r, s, on: !gridOf(tab)[r][s] }, r, s);
       renderTabs(); save();
       return;
     }
-    if (t.classList.contains("lab__name")) { preview(tab, +t.dataset.row); return; }
+    if (t.classList.contains("lab__name")) {
+      if (!playing || e.detail === 0) liveHit(tab, +t.dataset.row); // while playing, pointerdown did it
+      return;
+    }
+    if (t.dataset.pat) { S.edit = +t.dataset.pat; renderPats(); renderTabs(); renderGrid(); return; }
     if (t.dataset.tab) { tab = t.dataset.tab; renderTabs(); renderInst(); return; }
     if (t.dataset.tone) {
       S.inst[tab].tone = t.dataset.tone;
@@ -719,12 +993,25 @@
     switch (t.dataset.act) {
       case "play": playing ? stop() : start(); break;
       case "surprise": INSTS.forEach((i) => randomize(i.id)); refreshAll(); save(); msg("Fresh beat! Press play."); if (!playing) start(); break;
-      case "clear": INSTS.forEach((i) => (S.inst[i.id].grid = emptyGrid(rowsOf(i)))); renderTabs(); renderGrid(); save(); break;
+      case "clear": INSTS.forEach((i) => (S.inst[i.id].pats = [emptyGrid(rowsOf(i)), emptyGrid(rowsOf(i))])); renderTabs(); renderGrid(); save(); break;
+      case "undo": undo(); break;
+      case "challenge": startChallenge(); break;
+      case "chain":
+        S.chain = !S.chain; renderPats(); save();
+        if (S.chain && patEmpty(1)) msg("Pattern B is empty. Copy A to B, then change it up!", 5000);
+        break;
+      case "copy-pat": {
+        const from = S.edit, to = 1 - from;
+        INSTS.forEach((i) => (S.inst[i.id].pats[to] = gridOf(i.id, from).map((row) => [...row])));
+        S.edit = to; renderPats(); renderTabs(); renderGrid(); save();
+        msg(`Copied! You're now editing ${to ? "B" : "A"}.`);
+        break;
+      }
       case "share": share(); break;
       case "record": toggleRecord(); break;
       case "mute": S.inst[tab].mute = !S.inst[tab].mute; t.setAttribute("aria-pressed", String(S.inst[tab].mute)); applyMix(); renderTabs(); save(); break;
       case "rand-inst": randomize(tab); renderTabs(); renderGrid(); save(); break;
-      case "clear-inst": S.inst[tab].grid = emptyGrid(rowsOf(BY_ID[tab])); renderTabs(); renderGrid(); save(); break;
+      case "clear-inst": S.inst[tab].pats[S.edit] = emptyGrid(rowsOf(BY_ID[tab])); renderTabs(); renderGrid(); save(); break;
     }
   });
   root.addEventListener("input", (e) => {
@@ -733,23 +1020,29 @@
     else if (k === "swing") { S.swing = v / 100; $('[data-o="swing"]').textContent = v + "%"; }
     else if (k === "space") { S.space = v / 100; $('[data-o="space"]').textContent = v + "%"; applyMix(); }
     else if (k === "vol") { S.inst[tab].vol = v / 100; applyMix(); }
+    else if (k === "name") S.name = cleanName(e.target.value);
     else return;
-    save();
+    store(); // the "change" event below makes the Undo step
   });
   root.addEventListener("change", (e) => {
     const k = e.target.dataset.k;
     if (k === "key") { S.key = +e.target.value; renderGrid(); save(); }
     else if (k === "scale") { S.scale = e.target.value; renderGrid(); save(); }
-    else if (k === "preset" && e.target.value) { applyPreset(e.target.value); msg(`${PRESETS[e.target.value].name} loaded. Press play!`); }
+    else if (k === "preset" && e.target.value) {
+      const id = e.target.value;
+      e.target.value = ""; // so the same style can be picked again
+      if (id.startsWith("pick:")) applyPick(+id.slice(5));
+      else { applyPreset(id); msg(`${PRESETS[id].name} loaded. Press play!`); }
+    }
+    else save();
   });
 
   /* ── Start-up: shared link → saved beat → Tropical preset ── */
   let hasShared = false;
-  const m = location.hash.match(/^#beat=([A-Za-z0-9_-]+)$/);
   let loaded = false;
-  if (m) {
+  if (location.hash.startsWith("#beat=")) {
     try {
-      S = deserialize(JSON.parse(fromB64(m[1])));
+      S = parseLink(location.hash);
       hasShared = loaded = true;
       history.replaceState(null, "", location.pathname + location.search);
       save();
@@ -762,8 +1055,9 @@
     } catch (e) {}
   }
   if (!loaded) applyPreset("tropical");
+  committed = JSON.stringify(serialize()); undoStack = []; updateUndoBtn(); // Undo starts here
   refreshAll();
-  if (hasShared) setTimeout(() => msg("Someone shared a beat with you. Press play!", 8000), 50);
+  if (hasShared) setTimeout(() => msg(`Someone sent you ${S.name ? `“${S.name}”` : "a beat"}. Press play!`, 8000), 50);
 
   window.BeatLab = {
     isOn: () => playing,
